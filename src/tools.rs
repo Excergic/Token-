@@ -86,6 +86,8 @@ their own .env"
     Spawn(std::io::Error),
     #[error("command was killed after {secs}s without finishing")]
     ExecTimeout { secs: u64 },
+    #[error("the sub-agent stopped without an answer: {0}")]
+    Agent(String),
 }
 
 /// A tool as the model should see it, in no provider's shape. Each transport
@@ -132,6 +134,19 @@ pub trait Tool: Send {
     fn concerns(&self, _arguments: &str, _root: &Path) -> Vec<String> {
         Vec::new()
     }
+
+    /// Run with the same approver the registry consults. Only a tool whose
+    /// own work makes further changes overrides this: the `agent` tool hands
+    /// it to the run it starts, so every change that run makes is asked about
+    /// exactly as if this run had made it. Everything else ignores it.
+    fn call_approved(
+        &self,
+        arguments: &str,
+        root: &Path,
+        _approve: &mut dyn FnMut(&Approval) -> bool,
+    ) -> Result<String, ToolError> {
+        self.call(arguments, root)
+    }
 }
 
 /// Every tool that exists. The model-visible list and dispatch both read from
@@ -163,6 +178,14 @@ impl Registry {
             backend,
             sandbox,
         }));
+        self
+    }
+
+    /// Add a tool defined outside this module. The `agent` tool lives with
+    /// the runtime, because it starts one, and this module must not learn
+    /// what a conversation is.
+    pub fn with_tool(mut self, tool: Box<dyn Tool + Send>) -> Self {
+        self.tools.push(tool);
         self
     }
 
@@ -219,7 +242,7 @@ impl Registry {
 
         // Every tool's output passes through the context cap, not just
         // read_file: an exec tool's output would need the same guard.
-        tool.call(arguments, root)
+        tool.call_approved(arguments, root, approve)
             .map(|output| truncate_for_context(output, self.max_output_bytes))
     }
 }
@@ -1137,6 +1160,82 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ToolError::InvalidArguments(_)), "got {err}");
         assert!(!dir.join("a.txt").exists());
+    }
+
+    // --- tools defined elsewhere ---
+
+    /// Stands in for the `agent` tool: it does not mutate, but its work asks
+    /// the approver on its own account.
+    struct Delegating;
+
+    impl Tool for Delegating {
+        fn name(&self) -> &'static str {
+            "delegating"
+        }
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "delegating",
+                description: "test",
+                parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            }
+        }
+        fn call(&self, _arguments: &str, _root: &Path) -> Result<String, ToolError> {
+            unreachable!("the registry must go through call_approved")
+        }
+        fn call_approved(
+            &self,
+            _arguments: &str,
+            _root: &Path,
+            approve: &mut dyn FnMut(&Approval) -> bool,
+        ) -> Result<String, ToolError> {
+            let concerns = Vec::new();
+            let request = Approval {
+                tool: "write_file",
+                preview: "inner.txt",
+                concerns: &concerns,
+            };
+            Ok(match approve(&request) {
+                true => "approved".into(),
+                false => "declined".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_registered_tool_is_offered_and_dispatched() {
+        let registry = Registry::new(DEFAULT_MAX_TOOL_OUTPUT_BYTES).with_tool(Box::new(Delegating));
+        assert!(registry.names().contains("delegating"));
+        assert!(
+            registry
+                .specs()
+                .iter()
+                .any(|spec| spec.name == "delegating")
+        );
+    }
+
+    #[test]
+    fn the_approver_reaches_a_tool_that_asks_on_its_own_account() {
+        // The sub-agent's writes must be put to the same person, through the
+        // same approver, as the parent's. A tool that never mutates is not
+        // asked about itself, but what it asks for is still answered.
+        let registry = Registry::new(DEFAULT_MAX_TOOL_OUTPUT_BYTES).with_tool(Box::new(Delegating));
+        let root = project_root();
+        let mut asked = Vec::new();
+        let mut record = |request: &Approval| {
+            asked.push(request.preview.to_string());
+            false
+        };
+        let out = registry
+            .dispatch("delegating", "{}", &root, &mut record)
+            .unwrap();
+        assert_eq!(out, "declined");
+        assert_eq!(asked, ["inner.txt"]);
+        assert_eq!(
+            registry
+                .dispatch("delegating", "{}", &root, &mut allow)
+                .unwrap(),
+            "approved"
+        );
     }
 
     // --- terminal ---

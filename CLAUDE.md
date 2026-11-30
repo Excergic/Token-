@@ -18,6 +18,7 @@ cargo run -- "Run the tests and tell me what fails"  # asks before each command
 cargo run -- --no-exec "Explain src/runtime.rs"      # no shell tool at all
 cargo run -- --sandbox off --allow-network "..."     # unconfined, network on
 cargo run -- --tui                                   # interactive screen
+cargo run -- --subagents "..."                       # offer the agent tool
 cargo test
 ```
 
@@ -43,6 +44,7 @@ llm/chat.rs    the ONLY module that knows the chat/completions JSON
 llm/responses.rs  the ONLY module that knows the Responses JSON
 tools.rs       Tool trait, Registry, handlers; know nothing about conversations
                read_file, write_file, terminal all live behind that trait
+subagent.rs    the `agent` tool: one task to a fresh AgentRuntime, answer back
 policy.rs      what the agent may never read or write; no I/O, pure decisions
 secrets.rs     redaction for secrets policy.rs had no chance to refuse
 sandbox.rs     OS-enforced confinement; the ONLY module that knows Seatbelt
@@ -244,6 +246,17 @@ transcript can be inspected, truncated or replayed later.
   whose `choices` is empty, then `[DONE]`. `Option` fields handle that; a
   defaulted `Vec` would not, which is the trap the non-streaming client already
   fell into once.
+- **A sub-agent is a tool, and asks through its parent.** `agent` is a `Tool`
+  impl in `subagent.rs`, not a branch in the loop. It builds a child
+  `AgentRuntime` with an empty conversation and returns its final answer as
+  the tool result. The child is handed the parent's approver through
+  `Tool::call_approved`, so `--yes`, "Allow Always" and the concerns that
+  override both cover its work exactly as the parent's; a child that could
+  approve itself would be a way around every prompt. It shares the parent's
+  cancel flag, gets the same sandbox from the composition root, gets no
+  `agent` tool of its own (one level deep), and is never recorded: only the
+  parent's transcript, with the answer in it, reaches the session database.
+  Opt-in with `--subagents`, since each call is a whole extra run.
 - **A non-zero exit is an answer, not a tool failure.** A failing `cargo test`
   is what the model asked to see, so the status and output come back as a
   result. Only a timeout or a failure to spawn is an error.
@@ -288,7 +301,7 @@ The paths below are this crate's modules. A Codex-shaped tree (`core/src/`,
 | Model client | `llm/` | OpenAI chat, OpenAI Responses, Sarvam via the same transports. No Anthropic, no streaming, no `max_tokens` / `reasoning_effort` / `max_output_tokens`, no reasoning items carried across a tool loop. |
 | Prompt templates | `format!` in `runtime.rs` | One string that grew a clause per feature. Not a file that can be diffed and tested on its own. |
 | Task decomposition | — | Not built. The model picks one tool at a time. |
-| Sub-agents | — | Not built. This would turn one loop into an orchestrator. |
+| Sub-agents | `subagent.rs`, `--subagents` | One level of delegation through the `agent` tool. Child shares approval, cancel and sandbox; not recorded. Under `--tui` its tool calls are not shown, only its approvals. No parallel children, no per-child turn limit. |
 | Learned allowlists | `Approval` in `tools.rs` | "Allow Always" is a `bool` that dies with the process, on purpose. A persisted allowlist needs review and revoke before it exists. |
 | Guardian review | approval prompt on stdin | Blocking, in the loop. No async handoff. |
 | TUI | `src/tui/`, `--tui` | Interactive screen. One-shot CLI stays the default. Styled markdown, syntax-highlighted code frames, boxed tables, gradient header and composer, blinking caret, word-level editing keys (branch `tui-design`). Streamed text is plain until the turn finishes. |
@@ -346,7 +359,8 @@ wording and module placement stay the owner's call.
     drawn by ratatui; the runtime loop is unchanged and reports progress
     through `TurnSink`. Model-token streaming is still not in the client, so
     the live cell is the in-flight tool, not a partial completion. Sub-agents
-    are still not started.
+    have a first version: the `agent` tool, one level deep, behind
+    `--subagents`.
 
 ## Environment note
 

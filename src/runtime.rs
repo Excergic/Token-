@@ -9,12 +9,20 @@ use crate::llm::{LlmClient, LlmError};
 use crate::sandbox::{Backend, SandboxPolicy};
 use crate::secrets;
 use crate::session::{Session, SessionError, SessionStore};
+use crate::subagent::{AgentTool, Spawn};
 use crate::tools::{Approval, Registry};
 
 /// Stands in for a tool result with nothing in it. An empty string is not a
 /// valid tool message on at least one provider, and "nothing" is information
 /// the model needs either way.
 const EMPTY_RESULT: &str = "(the tool produced no output)";
+
+/// Added to a sub-agent's system prompt. It has no conversation to lean on
+/// and nobody reads its answer but the run that started it.
+const SUBAGENT_PROMPT: &str = "You were started by another agent to do this one task, and \
+your final answer goes back to that agent, not to the user. It cannot see your tool calls \
+or their results, so make the answer a complete report: what you found, which files you \
+read or changed, and anything you could not do.";
 
 /// Most assistant turns one run may take before giving up.
 const MAX_TURNS: usize = 10;
@@ -65,6 +73,13 @@ pub struct AgentRuntime {
     sink: Option<Box<dyn TurnSink>>,
     /// Shared with the screen so Esc can stop the loop between tools.
     cancel: Arc<AtomicBool>,
+    /// Started by another run's `agent` tool. Its answer goes back to that
+    /// run rather than to the user, and its trace is indented beneath it.
+    delegated: bool,
+    /// Write no trace at all. Set on a sub-agent under the TUI, where a line
+    /// on stderr would land on top of the screen and the parent's sink is
+    /// not this run's to draw on.
+    quiet: bool,
 }
 
 /// What the screen needs while a turn is in flight. The runtime does not draw.
@@ -123,7 +138,34 @@ impl AgentRuntime {
             auto_approve: false,
             sink: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            delegated: false,
+            quiet: false,
         }
+    }
+
+    /// Offer the `agent` tool. `spawn` builds each child run; the
+    /// composition root decides what it may do, and gives it no `agent` tool
+    /// of its own, so delegation is one level deep. The child shares this
+    /// run's cancel flag, so stopping the parent stops whatever it started.
+    pub fn with_subagents(mut self, spawn: Spawn) -> Self {
+        let tool = AgentTool::new(spawn, Arc::clone(&self.cancel));
+        self.tools = self.tools.with_tool(Box::new(tool));
+        self
+    }
+
+    /// Mark this run as a sub-agent: told so in its prompt, and traced
+    /// indented beneath its parent, or not at all when `quiet`.
+    pub fn into_subagent(mut self, quiet: bool) -> Self {
+        self.delegated = true;
+        self.quiet = quiet;
+        self
+    }
+
+    /// Stop on the same signal as another run. A sub-agent takes its
+    /// parent's, so Esc or an interrupt does not leave it running.
+    pub(crate) fn share_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Draw progress on a screen instead of stderr. The one-shot CLI never
@@ -178,7 +220,6 @@ impl AgentRuntime {
             return Err(RuntimeError::EmptyTask);
         }
 
-        let specs = self.tools.specs();
         let (mut conversation, session) = self.open()?;
 
         // A resumed transcript already carries the system prompt it was built
@@ -191,12 +232,49 @@ impl AgentRuntime {
         self.record(&mut conversation, &session, Message::User(task.to_string()))?;
 
         // Set once the user picks "Allow Always". Scoped to this run, so the
-        // consent dies with the process and is never written down.
+        // consent dies with the process and is never written down. A
+        // sub-agent asks through this same closure, so the choice covers the
+        // work it does too, and a concern still reaches the user.
         let mut allow_all = false;
+        let mut approve = |request: &Approval| self.approve(request, &mut allow_all);
 
         // A cancel from the previous turn must not kill this one.
         self.cancel.store(false, Ordering::Relaxed);
 
+        self.drive(conversation, &session, &mut approve)
+    }
+
+    /// Run one task handed over by another run's `agent` tool. A fresh
+    /// conversation that is never recorded: the parent records the answer as
+    /// its tool result, and a child transcript in the database would be one
+    /// `--resume` could pick up as if it were the directory's own.
+    ///
+    /// `approve` is the parent's, so every change is asked about exactly as
+    /// the parent's own would be. The cancel flag is not reset here: it is
+    /// the parent's, and clearing it would swallow an interrupt.
+    pub fn run_delegated(
+        &self,
+        task: &str,
+        approve: &mut dyn FnMut(&Approval) -> bool,
+    ) -> Result<String, RuntimeError> {
+        let task = task.trim();
+        if task.is_empty() {
+            return Err(RuntimeError::EmptyTask);
+        }
+        let mut conversation = Conversation::new();
+        conversation.push(Message::System(self.system_prompt()));
+        conversation.push(Message::User(task.to_string()));
+        self.drive(conversation, &None, approve)
+    }
+
+    /// The tool loop: model, tools, results, until a final answer.
+    fn drive(
+        &self,
+        mut conversation: Conversation,
+        session: &Option<Session<'_>>,
+        approve: &mut dyn FnMut(&Approval) -> bool,
+    ) -> Result<String, RuntimeError> {
+        let specs = self.tools.specs();
         let mut corrections = 0;
         for _ in 0..MAX_TURNS {
             if self.cancelled() {
@@ -213,7 +291,7 @@ impl AgentRuntime {
                 }
                 false => self.llm.send(conversation.messages(), &specs)?,
             };
-            self.record(&mut conversation, &session, completion.message.clone())?;
+            self.record(&mut conversation, session, completion.message.clone())?;
 
             let Message::Assistant {
                 content,
@@ -262,11 +340,10 @@ impl AgentRuntime {
                     arguments: call.arguments.clone(),
                 });
                 self.trace(&format!("→ {} {}", call.name, call.arguments));
-                let mut approve = |request: &Approval| self.approve(request, &mut allow_all);
                 let result =
                     match self
                         .tools
-                        .dispatch(&call.name, &call.arguments, &self.root, &mut approve)
+                        .dispatch(&call.name, &call.arguments, &self.root, approve)
                     {
                         Ok(output) => output,
                         Err(err) => {
@@ -300,7 +377,7 @@ impl AgentRuntime {
 
                 self.record(
                     &mut conversation,
-                    &session,
+                    session,
                     Message::Tool {
                         tool_call_id: call.id,
                         content,
@@ -416,8 +493,12 @@ impl AgentRuntime {
     /// Stderr when nobody is drawing. A sink already has the structured events,
     /// and a line on stderr would land on top of the screen.
     fn trace(&self, line: &str) {
-        if self.sink.is_none() {
-            eprintln!("{line}");
+        if self.sink.is_some() || self.quiet {
+            return;
+        }
+        match self.delegated {
+            true => eprintln!("  ┊ {line}"),
+            false => eprintln!("{line}"),
         }
     }
 
@@ -462,6 +543,14 @@ impl AgentRuntime {
     /// The tool names come from the registry, so the prompt cannot advertise a
     /// tool that does not exist.
     fn system_prompt(&self) -> String {
+        let prompt = self.base_prompt();
+        match self.delegated {
+            true => format!("{prompt} {SUBAGENT_PROMPT}"),
+            false => prompt,
+        }
+    }
+
+    fn base_prompt(&self) -> String {
         format!(
             "You are token, a coding agent that works inside the user's project directory. \
 The only tools that exist are: {}. Call them through the tool-calling mechanism; never \
