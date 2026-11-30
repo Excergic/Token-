@@ -76,6 +76,13 @@ pub struct Cli {
     #[arg(long)]
     pub tui: bool,
 
+    /// Offer the `agent` tool: the model may hand a self-contained task to a
+    /// fresh sub-agent with the same tools and confinement. Its changes are
+    /// approved like any other. Off by default, because each one is a whole
+    /// extra run's worth of model calls.
+    #[arg(long)]
+    pub subagents: bool,
+
     /// Session database (default: ~/.token/sessions.db)
     #[arg(long, value_name = "PATH")]
     session_db: Option<PathBuf>,
